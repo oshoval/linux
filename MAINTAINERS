@@ -29836,6 +29836,7 @@ L:	netdev@vger.kernel.org
 L:	virtualization@lists.linux.dev
 S:	Maintained
 F:	drivers/net/virtio_net.c
+F:	drivers/net/virtio_net_sriov.h
 F:	include/linux/virtio_net.h
 F:	include/uapi/linux/virtio_net.h
 F:	tools/testing/selftests/drivers/net/virtio_net/

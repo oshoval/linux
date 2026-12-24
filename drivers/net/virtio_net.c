@@ -20,6 +20,7 @@
 #include <linux/filter.h>
 #include <linux/kernel.h>
 #include <linux/dim.h>
+#include <linux/pci.h>
 #include <net/route.h>
 #include <net/xdp.h>
 #include <net/net_failover.h>
@@ -27,6 +28,7 @@
 #include <net/netdev_queues.h>
 #include <net/xdp_sock_drv.h>
 #include <net/page_pool/helpers.h>
+#include "virtio_net_sriov.h"
 
 static int napi_weight = NAPI_POLL_WEIGHT;
 module_param(napi_weight, int, 0444);
@@ -34,6 +36,11 @@ module_param(napi_weight, int, 0444);
 static bool csum = true, gso = true, napi_tx = true;
 module_param(csum, bool, 0444);
 module_param(gso, bool, 0444);
+
+static bool experimental_sriov;
+module_param(experimental_sriov, bool, 0444);
+MODULE_PARM_DESC(experimental_sriov,
+		 "Enable the experimental QEMU PF control protocol (not a virtio standard)");
 module_param(napi_tx, bool, 0644);
 
 #define VIRTIO_OFFLOAD_MAP_MIN	46
@@ -420,6 +427,7 @@ struct virtnet_info {
 
 	/* Has control virtqueue */
 	bool has_cvq;
+	bool sriov_admin;
 
 	/* Lock to protect the control VQ */
 	struct mutex cvq_lock;
@@ -3667,6 +3675,112 @@ static bool virtnet_send_command(struct virtnet_info *vi, u8 class, u8 cmd,
 	return virtnet_send_command_reply(vi, class, cmd, out, NULL);
 }
 
+static int virtnet_sriov_command(struct virtnet_info *vi, u8 command, int vf,
+				 const u8 *mac, u16 vlan,
+				 struct virtio_net_sriov_response *response)
+{
+	struct {
+		struct virtio_net_sriov_request request;
+		struct virtio_net_sriov_response response;
+	} *buffer;
+	struct scatterlist out, in;
+	int err = -EIO;
+
+	if (command != VIRTIO_NET_X_SRIOV_PROBE && !vi->sriov_admin)
+		return -EOPNOTSUPP;
+	if (vf < 0)
+		return -EINVAL;
+
+	buffer = kzalloc_obj(*buffer);
+	if (!buffer)
+		return -ENOMEM;
+	buffer->request.version = cpu_to_le16(VIRTIO_NET_X_SRIOV_VERSION);
+	buffer->request.vf = cpu_to_le32(vf);
+	if (mac)
+		ether_addr_copy(buffer->request.mac, mac);
+	buffer->request.vlan = cpu_to_le16(vlan);
+	sg_init_one(&out, &buffer->request, sizeof(buffer->request));
+	sg_init_one(&in, &buffer->response, sizeof(buffer->response));
+	if (!virtnet_send_command_reply(vi, VIRTIO_NET_CTRL_X_SRIOV, command,
+					&out, &in))
+		goto out;
+	if (le32_to_cpu(buffer->response.signature) !=
+	    VIRTIO_NET_X_SRIOV_SIGNATURE ||
+	    le16_to_cpu(buffer->response.version) != VIRTIO_NET_X_SRIOV_VERSION) {
+		err = -EPROTO;
+		goto out;
+	}
+	switch (le16_to_cpu(buffer->response.result)) {
+	case VIRTIO_NET_X_SRIOV_OK:
+		if (response)
+			*response = buffer->response;
+		err = 0;
+		break;
+	case VIRTIO_NET_X_SRIOV_INVALID:
+		err = -EINVAL;
+		break;
+	case VIRTIO_NET_X_SRIOV_UNSUPPORTED:
+		err = -EOPNOTSUPP;
+		break;
+	default:
+		err = -EPROTO;
+		break;
+	}
+out:
+	kfree(buffer);
+	return err;
+}
+
+static bool virtnet_sriov_valid_vf(struct net_device *dev, int vf)
+{
+	struct device *parent = dev->dev.parent;
+
+	return parent && dev_is_pci(parent) && vf >= 0 &&
+	       vf < pci_num_vf(to_pci_dev(parent));
+}
+
+static int virtnet_get_vf_config(struct net_device *dev, int vf,
+				 struct ifla_vf_info *info)
+{
+	struct virtio_net_sriov_response response;
+	struct virtnet_info *vi = netdev_priv(dev);
+	int err;
+
+	if (!virtnet_sriov_valid_vf(dev, vf))
+		return -EINVAL;
+	err = virtnet_sriov_command(vi, VIRTIO_NET_X_SRIOV_GET, vf, NULL, 0,
+				    &response);
+	if (err)
+		return err;
+	info->vf = vf;
+	ether_addr_copy(info->mac, response.mac);
+	info->vlan = le16_to_cpu(response.vlan);
+	info->qos = 0;
+	info->min_tx_rate = 0;
+	info->max_tx_rate = 0;
+	info->vlan_proto = htons(ETH_P_8021Q);
+	return 0;
+}
+
+static int virtnet_set_vf_mac(struct net_device *dev, int vf, u8 *mac)
+{
+	if (!virtnet_sriov_valid_vf(dev, vf) || !is_valid_ether_addr(mac))
+		return -EINVAL;
+	return virtnet_sriov_command(netdev_priv(dev), VIRTIO_NET_X_SRIOV_SET_MAC,
+				    vf, mac, 0, NULL);
+}
+
+static int virtnet_set_vf_vlan(struct net_device *dev, int vf, u16 vlan,
+			       u8 qos, __be16 proto)
+{
+	if (!virtnet_sriov_valid_vf(dev, vf) || vlan > 4094)
+		return -EINVAL;
+	if (qos || proto != htons(ETH_P_8021Q))
+		return -EOPNOTSUPP;
+	return virtnet_sriov_command(netdev_priv(dev), VIRTIO_NET_X_SRIOV_SET_VLAN,
+				    vf, NULL, vlan, NULL);
+}
+
 static int virtnet_set_mac_address(struct net_device *dev, void *p)
 {
 	struct virtnet_info *vi = netdev_priv(dev);
@@ -6309,6 +6423,9 @@ static netdev_features_t virtnet_features_check(struct sk_buff *skb,
 }
 
 static const struct net_device_ops virtnet_netdev = {
+	.ndo_get_vf_config   = virtnet_get_vf_config,
+	.ndo_set_vf_mac      = virtnet_set_vf_mac,
+	.ndo_set_vf_vlan     = virtnet_set_vf_vlan,
 	.ndo_open            = virtnet_open,
 	.ndo_stop   	     = virtnet_close,
 	.ndo_start_xmit      = start_xmit,
@@ -7113,6 +7230,14 @@ static int virtnet_probe(struct virtio_device *vdev)
 	virtio_config_driver_disable(vi->vdev);
 
 	virtio_device_ready(vdev);
+
+	if (experimental_sriov && vi->has_cvq &&
+	    virtio_has_feature(vdev, VIRTIO_F_SR_IOV) &&
+	    !virtnet_sriov_command(vi, VIRTIO_NET_X_SRIOV_PROBE,
+				   0, NULL, 0, NULL)) {
+		vi->sriov_admin = true;
+		netdev_warn(dev, "experimental SR-IOV management enabled\n");
+	}
 
 	if (vi->has_rss || vi->has_rss_hash_report) {
 		if (!virtnet_commit_rss_command(vi)) {
