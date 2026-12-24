@@ -3679,10 +3679,8 @@ static int virtnet_sriov_command(struct virtnet_info *vi, u8 command, int vf,
 				 const u8 *mac, u16 vlan,
 				 struct virtio_net_sriov_response *response)
 {
-	struct {
-		struct virtio_net_sriov_request request;
-		struct virtio_net_sriov_response response;
-	} *buffer;
+	struct virtio_net_sriov_request *request;
+	struct virtio_net_sriov_response *reply;
 	struct scatterlist out, in;
 	int err = -EIO;
 
@@ -3691,29 +3689,34 @@ static int virtnet_sriov_command(struct virtnet_info *vi, u8 command, int vf,
 	if (vf < 0)
 		return -EINVAL;
 
-	buffer = kzalloc_obj(*buffer);
-	if (!buffer)
+	request = kzalloc_obj(*request);
+	if (!request)
 		return -ENOMEM;
-	buffer->request.version = cpu_to_le16(VIRTIO_NET_X_SRIOV_VERSION);
-	buffer->request.vf = cpu_to_le32(vf);
+	reply = kzalloc_obj(*reply);
+	if (!reply) {
+		kfree(request);
+		return -ENOMEM;
+	}
+
+	request->version = cpu_to_le16(VIRTIO_NET_X_SRIOV_VERSION);
+	request->vf = cpu_to_le32(vf);
 	if (mac)
-		ether_addr_copy(buffer->request.mac, mac);
-	buffer->request.vlan = cpu_to_le16(vlan);
-	sg_init_one(&out, &buffer->request, sizeof(buffer->request));
-	sg_init_one(&in, &buffer->response, sizeof(buffer->response));
+		ether_addr_copy(request->mac, mac);
+	request->vlan = cpu_to_le16(vlan);
+	sg_init_one(&out, request, sizeof(*request));
+	sg_init_one(&in, reply, sizeof(*reply));
 	if (!virtnet_send_command_reply(vi, VIRTIO_NET_CTRL_X_SRIOV, command,
 					&out, &in))
 		goto out;
-	if (le32_to_cpu(buffer->response.signature) !=
-	    VIRTIO_NET_X_SRIOV_SIGNATURE ||
-	    le16_to_cpu(buffer->response.version) != VIRTIO_NET_X_SRIOV_VERSION) {
+	if (le32_to_cpu(reply->signature) != VIRTIO_NET_X_SRIOV_SIGNATURE ||
+	    le16_to_cpu(reply->version) != VIRTIO_NET_X_SRIOV_VERSION) {
 		err = -EPROTO;
 		goto out;
 	}
-	switch (le16_to_cpu(buffer->response.result)) {
+	switch (le16_to_cpu(reply->result)) {
 	case VIRTIO_NET_X_SRIOV_OK:
 		if (response)
-			*response = buffer->response;
+			*response = *reply;
 		err = 0;
 		break;
 	case VIRTIO_NET_X_SRIOV_INVALID:
@@ -3727,7 +3730,8 @@ static int virtnet_sriov_command(struct virtnet_info *vi, u8 command, int vf,
 		break;
 	}
 out:
-	kfree(buffer);
+	kfree(reply);
+	kfree(request);
 	return err;
 }
 
