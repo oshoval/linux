@@ -6840,7 +6840,11 @@ static int virtnet_probe(struct virtio_device *vdev)
 	dev->features = NETIF_F_HIGHDMA;
 
 	dev->ethtool_ops = &virtnet_ethtool_ops;
-	SET_NETDEV_DEV(dev, &vdev->dev);
+	/* SR-IOV tooling locates the PF netdev through the PCI physfn link. */
+	if (virtio_has_feature(vdev, VIRTIO_F_SR_IOV))
+		SET_NETDEV_DEV(dev, vdev->dev.parent);
+	else
+		SET_NETDEV_DEV(dev, &vdev->dev);
 
 	/* Do we support "hardware" checksums? */
 	if (virtio_has_feature(vdev, VIRTIO_NET_F_CSUM)) {
